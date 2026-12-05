@@ -72,6 +72,32 @@ validate_inputs() {
   fi
 }
 
+prune_secret_versions() {
+  local secret_name="$1"
+  if ${DRY_RUN:-false}; then
+    echo -e "  ${CYAN}[dry-run]${NC} destroy superseded versions of $secret_name"
+    return 0
+  fi
+
+  local latest_version
+  latest_version="$(gcloud secrets versions describe latest --secret="$secret_name" \
+    --project="$GCP_PROJECT" --format="value(name.basename())")"
+
+  local version destroyed=0
+  for version in $(gcloud secrets versions list "$secret_name" --project="$GCP_PROJECT" \
+    --filter="state!=DESTROYED" --format="value(name.basename())"); do
+    [[ "$version" == "$latest_version" ]] && continue
+    if gcloud secrets versions destroy "$version" --secret="$secret_name" \
+      --project="$GCP_PROJECT" --quiet >/dev/null 2>&1; then
+      destroyed=$((destroyed + 1))
+    else
+      warn "Could not destroy $secret_name version $version"
+    fi
+  done
+  [[ "$destroyed" -gt 0 ]] && pass "Destroyed $destroyed superseded version(s) of $secret_name"
+  return 0
+}
+
 write_secret() {
   local secret_name="$1"
   local secret_value="$2"
@@ -81,10 +107,24 @@ write_secret() {
   printf '%s' "$secret_value" >"$temp_file"
 
   if gcloud secrets describe "$secret_name" --project="$GCP_PROJECT" >/dev/null 2>&1; then
-    run gcloud secrets versions add "$secret_name" \
-      --data-file="$temp_file" \
-      --project="$GCP_PROJECT" >/dev/null
-    pass "Updated Secret Manager secret: $secret_name"
+    # Secret Manager bills per stored version, so only add a version when the
+    # value actually changed, then destroy the superseded ones. Cloud Run reads
+    # `:latest`, so older versions are never used.
+    local current_file
+    current_file="$(mktemp)"
+    chmod 600 "$current_file"
+    if gcloud secrets versions access latest --secret="$secret_name" \
+      --project="$GCP_PROJECT" --out-file="$current_file" >/dev/null 2>&1 \
+      && cmp -s "$temp_file" "$current_file"; then
+      pass "Secret Manager secret unchanged: $secret_name"
+    else
+      run gcloud secrets versions add "$secret_name" \
+        --data-file="$temp_file" \
+        --project="$GCP_PROJECT" >/dev/null
+      pass "Updated Secret Manager secret: $secret_name"
+      prune_secret_versions "$secret_name"
+    fi
+    rm -f "$current_file"
   else
     run gcloud secrets create "$secret_name" \
       --data-file="$temp_file" \
