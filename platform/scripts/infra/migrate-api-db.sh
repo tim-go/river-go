@@ -81,15 +81,23 @@ section "Cloud SQL Auth Proxy"
 if [[ "$DRY_RUN" == true ]]; then
   info "Would start cloud-sql-proxy $CLOUD_SQL_CONNECTION_NAME --address 127.0.0.1 --port $MIGRATION_PORT"
 else
+  # CI exports a service-account key via GOOGLE_APPLICATION_CREDENTIALS; use it
+  # directly. Locally, fall back to the developer's gcloud login.
+  if [[ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" && -f "$GOOGLE_APPLICATION_CREDENTIALS" ]]; then
+    PROXY_AUTH=(--credentials-file "$GOOGLE_APPLICATION_CREDENTIALS")
+  else
+    PROXY_AUTH=(--gcloud-auth)
+  fi
   cloud-sql-proxy "$CLOUD_SQL_CONNECTION_NAME" \
-    --gcloud-auth \
+    "${PROXY_AUTH[@]}" \
     --address 127.0.0.1 \
     --port "$MIGRATION_PORT" >/tmp/river-go-cloud-sql-proxy.log 2>&1 &
   PROXY_PID="$!"
   sleep 3
 
   if ! kill -0 "$PROXY_PID" >/dev/null 2>&1; then
-    fail "Cloud SQL Auth Proxy did not start; see /tmp/river-go-cloud-sql-proxy.log"
+    fail "Cloud SQL Auth Proxy did not start; log follows"
+    sed 's/^/    /' /tmp/river-go-cloud-sql-proxy.log >&2 || true
     print_summary "Cloud SQL migration"
     exit 1
   fi
